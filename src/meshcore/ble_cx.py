@@ -62,6 +62,13 @@ class BLEConnection:
         self._disconnect_callback = None
         self._background_tasks: set[asyncio.Task] = set()
         self._write_lock_obj: Optional[asyncio.Lock] = None
+        # True while connect() is working on self.client; a disconnect callback
+        # for that client must not release its D-Bus connection yet (see
+        # handle_disconnect).
+        self._connecting = False
+        # A client whose link dropped during connect(); released once the
+        # attempt has finished instead of under the running connect().
+        self._deferred_release: Optional[BleakClient] = None
 
     @property
     def _write_lock(self) -> asyncio.Lock:
@@ -136,6 +143,20 @@ class BLEConnection:
         Returns:
             The address used for connection, or None on failure.
         """
+        self._connecting = True
+        try:
+            return await self._connect()
+        finally:
+            self._connecting = False
+            # A release deferred by handle_disconnect while this attempt was
+            # in flight is safe again now: either the attempt failed and the
+            # client's bus is already gone (best-effort cleanup), or the
+            # client is abandoned and its bus needs the release (#135).
+            if self._deferred_release is not None:
+                deferred, self._deferred_release = self._deferred_release, None
+                self._spawn_background(self._release_dropped_client(deferred))
+
+    async def _connect(self):
         logger.debug(f"Connecting with client: {self.client}, address: {self.address}, device: {self.device}")
 
         await self._cleanup_stale_client()
@@ -230,7 +251,16 @@ class BLEConnection:
         )
         # Release the client that dropped -- the one bleak passes, not
         # self.client -- so its notify session doesn't outlive the link.
-        self._spawn_background(self._release_dropped_client(client))
+        # Not while a connect() is in flight on that same client: on Linux
+        # bleak releases the client's D-Bus connection only in disconnect(),
+        # so releasing now pulls the bus out from under the running
+        # connect() and its next D-Bus call fails ('NoneType' object has no
+        # attribute 'call', 'Failed to cancel connection', [Errno 9] Bad
+        # file descriptor). Defer the release to the end of the attempt.
+        if self._connecting and client is self.client:
+            self._deferred_release = client
+        else:
+            self._spawn_background(self._release_dropped_client(client))
 
         # Reset the address/client/device we found to what user specified
         # this allows to reconnect to the same device
