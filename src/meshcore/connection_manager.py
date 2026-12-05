@@ -59,6 +59,11 @@ class ConnectionManager:
         self._reconnect_attempts = 0
         self._is_connected = False
         self._reconnect_task = None
+        self._disconnecting = False
+        self._stop_lock = asyncio.Lock()
+        self._generation = 0
+        self._stop_had_connection = False
+        self._stop_closed = False
         self._disconnect_callback: Optional[Callable] = None
 
     def set_disconnect_callback(self, callback: Callable):
@@ -67,7 +72,15 @@ class ConnectionManager:
 
     async def connect(self) -> Optional[Any]:
         """Connect with event handling and state management."""
+        if self._disconnecting:
+            return None
+        generation = self._generation
         result = await self.connection.connect()
+        if generation != self._generation:
+            if self._disconnecting and result is not None:
+                self._stop_had_connection = True
+                self._stop_closed = False
+            return None
 
         if result is not None:
             self._is_connected = True
@@ -80,28 +93,61 @@ class ConnectionManager:
         return result
 
     async def disconnect(self):
-        """Disconnect with proper cleanup."""
-        if self._reconnect_task:
-            self._reconnect_task.cancel()
-            try:
-                await self._reconnect_task
-            except asyncio.CancelledError:
-                pass
-            self._reconnect_task = None
+        """Disconnect, retaining stop ownership through caller cancellation."""
+        async with self._stop_lock:
+            self._disconnecting = True
+            self._generation += 1
+            self._stop_had_connection = self._is_connected
+            self._stop_closed = False
+            cancelled = False
 
-        # Close the transport even when not marked connected: a link can be
-        # open after a connect() that returned None once it was up, or after
-        # handle_disconnect() marked it lost on a failed write. Each
-        # transport's disconnect() does nothing on a closed link.
-        await self.connection.disconnect()
-        if self._is_connected:
-            self._is_connected = False
-            await self._emit_event(
-                EventType.DISCONNECTED, {"reason": "manual_disconnect"}
-            )
+            async def wait_for_stop(task: asyncio.Task) -> None:
+                # Keep manual-stop ownership until the task has settled.
+                # Observe completion independently of caller cancellation.
+                nonlocal cancelled
+                while not task.done():
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError:
+                        cancelled = True
+
+            try:
+                try:
+                    task = self._reconnect_task
+                    if task is not None and task is not asyncio.current_task():
+                        task.cancel()
+                        await wait_for_stop(task)
+                        if not task.cancelled():
+                            task.result()
+                finally:
+                    self._reconnect_task = None
+                    # Close even if reconnect cleanup failed, or the caller
+                    # cancelled while an in-flight connection was settling.
+                    teardown = asyncio.create_task(self.connection.disconnect())
+                    await wait_for_stop(teardown)
+                    teardown.result()
+                    self._stop_closed = True
+            finally:
+                # Preserve a still-open connection if teardown failed. A
+                # callback confirming closure wins over the old state.
+                self._is_connected = self._stop_had_connection and not self._stop_closed
+                self._disconnecting = False
+                if self._stop_closed and self._stop_had_connection:
+                    await self._emit_event(
+                        EventType.DISCONNECTED, {"reason": "manual_disconnect"}
+                    )
+                if cancelled:
+                    raise asyncio.CancelledError
 
     async def handle_disconnect(self, reason: str = "unknown"):
         """Handle unexpected disconnections with optional auto-reconnect."""
+        if self._disconnecting:
+            # Write failures and response timeouts do not prove that the
+            # underlying link closed. Native loss callbacks do.
+            if reason in {"ble_disconnect", "serial_disconnect", "tcp_disconnect"}:
+                self._stop_closed = True
+                self._is_connected = False
+            return
         if not self._is_connected:
             return
 
@@ -131,7 +177,10 @@ class ConnectionManager:
         orphaned the running task reference — disconnect() could only cancel
         the newest pointer, leaving earlier attempts in flight (F03).
         """
+        generation = self._generation
         while self._reconnect_attempts < self.max_reconnect_attempts:
+            if self._disconnecting or generation != self._generation:
+                return
             self._reconnect_attempts += 1
             logger.debug(
                 f"Attempting reconnection ({self._reconnect_attempts}/{self.max_reconnect_attempts})"
@@ -142,6 +191,11 @@ class ConnectionManager:
 
             try:
                 result = await self.connection.connect()
+                if self._disconnecting or generation != self._generation:
+                    if self._disconnecting and result is not None:
+                        self._stop_had_connection = True
+                        self._stop_closed = False
+                    return
                 if result is not None:
                     self._is_connected = True
                     self._reconnect_attempts = 0
@@ -155,6 +209,12 @@ class ConnectionManager:
                                 f"Reconnect callback failed: {cb_err}"
                             )
 
+                    if (
+                        self._disconnecting
+                        or generation != self._generation
+                        or not self._is_connected
+                    ):
+                        return
                     await self._emit_event(
                         EventType.CONNECTED,
                         {"connection_info": result, "reconnected": True},
@@ -165,6 +225,8 @@ class ConnectionManager:
                 logger.debug(f"Reconnection attempt failed: {e}")
 
         # All attempts exhausted
+        if self._disconnecting or generation != self._generation:
+            return
         await self._emit_event(
             EventType.DISCONNECTED,
             {"reason": "reconnect_failed", "max_attempts_exceeded": True},
